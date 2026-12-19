@@ -36,6 +36,9 @@ DEFAULTS = {
     "map": "/data=/downloads",
     "movie_lib": "영화",
     "show_lib": "시리즈",
+    "restrict_age": 18,
+    "restrict_movie_lib": "영화(19)",
+    "restrict_show_lib": "시리즈(19)",
     "enabled": True,
 }
 
@@ -94,7 +97,10 @@ def run_sort(preview=False):
         cmd = [sys.executable, "-u", SCRIPT, cfg["source"], cfg["target"],
                "--min-age", str(int(cfg["min_age"])),
                "--url", cfg["url"], "--map", cfg["map"],
-               "--movie-lib", cfg["movie_lib"], "--show-lib", cfg["show_lib"]]
+               "--movie-lib", cfg["movie_lib"], "--show-lib", cfg["show_lib"],
+               "--restrict-age", str(int(cfg.get("restrict_age") or 0)),
+               "--restrict-movie-lib", cfg["restrict_movie_lib"],
+               "--restrict-show-lib", cfg["restrict_show_lib"]]
         if not preview:
             cmd.append("--run")
         env = dict(os.environ)
@@ -112,7 +118,8 @@ def run_sort(preview=False):
         # 정리할 것이 없던 자동 실행은 한 줄만 남김
         state["error"] = ""
         if not preview and "정리 대상 0개" in result and "실패" not in result and "라이브러리 생성" not in result \
-                and "폴더 이름 변경" not in result and "경로" not in result:
+                and "폴더 이름 변경" not in result and "경로" not in result \
+                and "[제한등급" not in result:
             append_log(f"[{stamp}] {kind}: 새 파일 없음")
         else:
             append_log(f"\n===== [{stamp}] {kind} =====\n{result}")
@@ -182,7 +189,8 @@ PAGE = """<!doctype html>
  details summary{{cursor:pointer;color:#9aa4ad;margin-top:12px}}
 </style></head><body><main>
 <h1>Jellyfin 자동정리</h1>
-<p class="sub">Downloads의 영상을 Media/Movies, Media/TV_OTT(시리즈별·시즌별)로 정리하고 Jellyfin에 등록합니다.</p>
+<p class="sub">Downloads의 영상을 Media/Movies, Media/TV_OTT(시리즈별·시즌별)로 정리하고 Jellyfin에 등록합니다.<br>
+관람등급이 제한 기준 이상이면 Media/Movies_19, Media/TV_OTT_19 로 옮겨 별도 라이브러리로 등록합니다.</p>
 {message}
 <div class="card status">
  <div>상태: <b>{status}</b></div>
@@ -199,6 +207,18 @@ PAGE = """<!doctype html>
  <div class="row">
   <div><label>영화 라이브러리 이름</label><input type="text" name="movie_lib" value="{movie_lib}"></div>
   <div><label>시리즈 라이브러리 이름</label><input type="text" name="show_lib" value="{show_lib}"></div>
+ </div>
+ <label>제한등급 기준 (Jellyfin이 받아온 관람등급으로 판단)</label>
+ <select name="restrict_age" style="width:100%;padding:9px 10px;border-radius:8px;border:1px solid #333d47;background:#0d1115;color:#fff;font-size:14px">
+  <option value="0" {ra0}>끄기 (제한 폴더로 옮기지 않음)</option>
+  <option value="18" {ra18}>청소년 관람불가 (18세 이상)</option>
+  <option value="17" {ra17}>청소년 관람불가 + 미국 R등급 (17세 이상)</option>
+  <option value="15" {ra15}>15세 이상</option>
+  <option value="12" {ra12}>12세 이상</option>
+ </select>
+ <div class="row">
+  <div><label>제한 영화 라이브러리 이름</label><input type="text" name="restrict_movie_lib" value="{restrict_movie_lib}"></div>
+  <div><label>제한 시리즈 라이브러리 이름</label><input type="text" name="restrict_show_lib" value="{restrict_show_lib}"></div>
  </div>
  <label><input type="checkbox" name="enabled" {enabled}> 자동 실행 켜기</label>
  <details><summary>고급 설정</summary>
@@ -237,6 +257,9 @@ class Handler(BaseHTTPRequestHandler):
             key_note=("저장됨 ✔ (바꿀 때만 다시 입력)" if cfg["api_key"] else "아직 없음"), interval_min=esc(cfg["interval_min"]),
             min_age=esc(cfg["min_age"]), movie_lib=esc(cfg["movie_lib"]), show_lib=esc(cfg["show_lib"]),
             enabled="checked" if cfg.get("enabled", True) else "",
+            restrict_movie_lib=esc(cfg["restrict_movie_lib"]),
+            restrict_show_lib=esc(cfg["restrict_show_lib"]),
+            **{f"ra{a}": ("selected" if int(cfg.get("restrict_age") or 0) == a else "") for a in (0, 18, 17, 15, 12)},
             url=esc(cfg["url"]), map=esc(cfg["map"]), target=esc(cfg["target"]),
             log=esc(read_log()),
         ).encode("utf-8")
@@ -263,13 +286,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/save":
             cfg = load_config()
             cfg["api_key"] = f("api_key")
-            for k in ("interval_min", "min_age"):
+            for k in ("interval_min", "min_age", "restrict_age"):
                 try:
                     cfg[k] = max(0, int(f(k, str(cfg[k]))))
                 except ValueError:
                     pass
             cfg["interval_min"] = max(1, cfg["interval_min"])
-            for k in ("movie_lib", "show_lib", "url", "map", "target"):
+            for k in ("movie_lib", "show_lib", "restrict_movie_lib", "restrict_show_lib", "url", "map", "target"):
                 if f(k):
                     cfg[k] = f(k)
             cfg["enabled"] = "enabled" in form
