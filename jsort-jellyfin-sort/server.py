@@ -110,7 +110,8 @@ def run_sort(preview=False):
         kind = "미리보기" if preview else "자동정리"
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # 정리할 것이 없던 자동 실행은 한 줄만 남김
-        if not preview and "정리 대상 0개" in result and "실패" not in result and "라이브러리 생성" not in result:
+        if not preview and "정리 대상 0개" in result and "실패" not in result and "라이브러리 생성" not in result \
+                and "폴더 이름 변경" not in result and "경로" not in result:
             append_log(f"[{stamp}] {kind}: 새 파일 없음")
         else:
             append_log(f"\n===== [{stamp}] {kind} =====\n{result}")
@@ -175,7 +176,7 @@ PAGE = """<!doctype html>
  details summary{{cursor:pointer;color:#9aa4ad;margin-top:12px}}
 </style></head><body><main>
 <h1>Jellyfin 자동정리</h1>
-<p class="sub">Downloads의 영상을 Media/Movies, Media/Shows(시리즈별·시즌별)로 정리하고 Jellyfin에 등록합니다.</p>
+<p class="sub">Downloads의 영상을 Media/Movies, Media/TV_OTT(시리즈별·시즌별)로 정리하고 Jellyfin에 등록합니다.</p>
 {message}
 <div class="card status">
  <div>상태: <b>{status}</b></div>

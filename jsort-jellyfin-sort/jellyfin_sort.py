@@ -8,7 +8,7 @@ Jellyfin 미디어 자동 정리 스크립트 (Umbrel용)
   대상폴더/
     Movies/
       인터스텔라 (2014)/인터스텔라 (2014).mkv
-    Shows/
+    TV_OTT/
       무빙/Season 01/무빙 S01E01.mkv
 
 같은 이름의 자막 파일(.srt .smi .ass 등)도 영상과 함께 옮겨집니다.
@@ -134,14 +134,19 @@ def make_show(head, season, ep):
     return {"type": "show", "title": title, "year": year, "season": season, "episode": ep}
 
 
+MOVIE_DIR = "Movies"
+SHOW_DIR = "TV_OTT"
+OLD_SHOW_DIRS = ["Shows"]   # 예전 이름 (자동으로 새 이름으로 바꿈)
+
+
 def destination(info, ext, target):
     if info["type"] == "movie":
         folder = f'{info["title"]} ({info["year"]})' if info["year"] else info["title"]
-        return os.path.join(target, "Movies", folder, folder + ext)
+        return os.path.join(target, MOVIE_DIR, folder, folder + ext)
     show = f'{info["title"]} ({info["year"]})' if info["year"] else info["title"]
     season = f'Season {info["season"]:02d}'
     fname = f'{info["title"]} S{info["season"]:02d}E{info["episode"]:02d}{ext}'
-    return os.path.join(target, "Shows", show, season, fname)
+    return os.path.join(target, SHOW_DIR, show, season, fname)
 
 
 def find_subtitles(video_path):
@@ -238,8 +243,8 @@ def register_libraries(args, target, moved=0):
 
     mapping = read_volume_map()
     libraries = [
-        (args.movie_lib, "movies", os.path.join(target, "Movies")),
-        (args.show_lib, "tvshows", os.path.join(target, "Shows")),
+        (args.movie_lib, "movies", os.path.join(target, MOVIE_DIR)),
+        (args.show_lib, "tvshows", os.path.join(target, SHOW_DIR)),
     ]
 
     try:
@@ -252,6 +257,27 @@ def register_libraries(args, target, moved=0):
         return
 
     changed = False
+
+    # 이름이 바뀐 예전 폴더 경로를 Jellyfin 라이브러리에서 빼기
+    for old_host in getattr(args, "renamed_from", []):
+        old_inner = to_jellyfin_path(old_host, mapping, args.map)
+        if not old_inner:
+            continue
+        for lib in existing:
+            if old_inner in (lib.get("Locations") or []):
+                if not args.run:
+                    print(f"[{lib.get('Name')}] 예전 경로 제거 예정: {old_inner}")
+                    continue
+                try:
+                    jf_request(args.url, key, "DELETE", "/Library/VirtualFolders/Paths",
+                               params={"name": lib.get("Name"), "path": old_inner,
+                                       "refreshLibrary": "false"})
+                    lib["Locations"].remove(old_inner)
+                    print(f"[{lib.get('Name')}] 예전 경로 제거: {old_inner}")
+                    changed = True
+                except urllib.error.HTTPError as e:
+                    print(f"[{lib.get('Name')}] 예전 경로 제거 실패 ({e.code})")
+
     for name, ctype, host_dir in libraries:
         if args.run and not os.path.isdir(host_dir):
             continue
@@ -317,9 +343,10 @@ def register_libraries(args, target, moved=0):
 
 
 def main():
+    global SHOW_DIR
     ap = argparse.ArgumentParser(description="Jellyfin용 영화/시리즈 자동 정리")
     ap.add_argument("source", help="정리할 영상이 있는 폴더 (하위 폴더 포함)")
-    ap.add_argument("target", help="Movies / Shows 폴더를 만들 위치")
+    ap.add_argument("target", help="Movies / TV_OTT 폴더를 만들 위치")
     ap.add_argument("--run", action="store_true", help="실제로 옮기기 (없으면 미리보기만)")
     ap.add_argument("--copy", action="store_true", help="옮기지 않고 복사하기")
     ap.add_argument("--keep-empty", action="store_true", help="정리 후 빈 폴더를 지우지 않기")
@@ -328,6 +355,7 @@ def main():
     ap.add_argument("--map", help="경로 변환 직접 지정: 서버경로=Jellyfin내부경로")
     ap.add_argument("--movie-lib", default="영화", help="영화 라이브러리 이름 (기본: 영화)")
     ap.add_argument("--show-lib", default="시리즈", help="시리즈 라이브러리 이름 (기본: 시리즈)")
+    ap.add_argument("--show-dir", default=SHOW_DIR, help="시리즈를 모을 폴더 이름 (기본: TV_OTT)")
     ap.add_argument("--min-age", type=int, default=0,
                     help="최근 N분 안에 바뀐 파일은 건너뜀 (업로드·다운로드 중인 파일 보호, 자동 실행 때 10 권장)")
     args = ap.parse_args()
@@ -336,6 +364,23 @@ def main():
     target = os.path.abspath(args.target)
     if not os.path.isdir(source):
         sys.exit(f"원본 폴더가 없습니다: {source}")
+
+    SHOW_DIR = args.show_dir
+
+    # 예전 시리즈 폴더(Shows)를 새 이름으로 바꾸기
+    renamed_from = []
+    for old in OLD_SHOW_DIRS:
+        old_path = os.path.join(target, old)
+        new_path = os.path.join(target, SHOW_DIR)
+        if old != SHOW_DIR and os.path.isdir(old_path):
+            if os.path.exists(new_path):
+                print(f"※ {old} 폴더와 {SHOW_DIR} 폴더가 둘 다 있습니다. {old} 안의 파일은 직접 옮겨 주세요.")
+            else:
+                print(f"[폴더 이름 변경] {old} → {SHOW_DIR}")
+                if args.run:
+                    os.rename(old_path, new_path)
+                renamed_from.append(old_path)
+    args.renamed_from = renamed_from
 
     mode = "실행" if args.run else "미리보기"
     print(f"=== Jellyfin 정리 [{mode}] ===")
@@ -350,7 +395,7 @@ def main():
         # 이미 정리된 대상 폴더는 다시 건드리지 않음
         dirs[:] = [d for d in dirs
                    if not os.path.abspath(os.path.join(root, d)).startswith(
-                       (os.path.join(target, "Movies"), os.path.join(target, "Shows")))
+                       tuple(os.path.join(target, d) for d in [MOVIE_DIR, SHOW_DIR] + OLD_SHOW_DIRS))
                    and not d.startswith(".")]
         for f in sorted(files):
             stem, ext = os.path.splitext(f)

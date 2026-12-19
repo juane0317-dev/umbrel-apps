@@ -4,10 +4,10 @@ name: Jellyfin 자동정리
 tagline: Downloads의 영상을 영화/시리즈로 정리하고 Jellyfin에 등록
 icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/jellyfin.svg
 category: media
-version: "1.0.0"
+version: "1.0.1"
 port: 4789
 description: >-
-  Downloads 폴더에 올린 영상을 주기적으로 Movies / Shows(시리즈별·시즌별) 폴더로 정리하고,
+  Downloads 폴더에 올린 영상을 주기적으로 Movies / TV_OTT(시리즈별·시즌별) 폴더로 정리하고,
   Jellyfin 라이브러리 등록과 스캔까지 자동으로 해 줍니다.
   앱 화면에서 Jellyfin API 키와 실행 주기를 설정하고, 정리 기록을 볼 수 있습니다.
 developer: 개인
@@ -17,7 +17,7 @@ submission: https://jellyfin.org
 repo: https://jellyfin.org
 support: https://jellyfin.org
 gallery: []
-releaseNotes: 첫 버전
+releaseNotes: 시리즈 폴더 이름을 Shows에서 TV_OTT로 변경 (기존 폴더와 Jellyfin 경로 자동 이전)
 dependencies: []
 path: ""
 defaultUsername: ""

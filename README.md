@@ -10,5 +10,5 @@ Umbrel 커뮤니티 앱 스토어 형식입니다. 이 저장소를 Umbrel에 �
 4. 앱을 열고 Jellyfin API 키 입력 → 저장 → "Jellyfin 연결 테스트"
 
 ## 폴더 구조
-- Downloads 에 올린 영상 → Downloads/Media/Movies, Downloads/Media/Shows/작품/Season NN
+- Downloads 에 올린 영상 → Downloads/Media/Movies, Downloads/Media/TV_OTT/작품/Season NN
 - 설정과 기록은 앱 데이터 폴더(data/)에 저장됩니다.
