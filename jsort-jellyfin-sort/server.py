@@ -39,7 +39,7 @@ DEFAULTS = {
     "enabled": True,
 }
 
-state = {"running": False, "last_run": None, "next_run": time.time() + 60}
+state = {"running": False, "last_run": None, "next_run": time.time() + 60, "error": ""}
 trigger = threading.Event()
 lock = threading.Lock()
 
@@ -110,6 +110,7 @@ def run_sort(preview=False):
         kind = "미리보기" if preview else "자동정리"
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # 정리할 것이 없던 자동 실행은 한 줄만 남김
+        state["error"] = ""
         if not preview and "정리 대상 0개" in result and "실패" not in result and "라이브러리 생성" not in result \
                 and "폴더 이름 변경" not in result and "경로" not in result:
             append_log(f"[{stamp}] {kind}: 새 파일 없음")
@@ -127,7 +128,12 @@ def scheduler():
         now = time.time()
         if trigger.is_set() or (cfg.get("enabled", True) and now >= state["next_run"]):
             trigger.clear()
-            run_sort()
+            try:
+                run_sort()
+            except Exception as e:  # noqa
+                state["error"] = f"정리 실행 오류: {e}"
+                print(state["error"], flush=True)
+                state["running"] = False
             state["next_run"] = time.time() + interval
         time.sleep(5)
 
@@ -184,7 +190,7 @@ PAGE = """<!doctype html>
  <div>다음 실행: <b>{next}</b></div>
 </div>
 <form class="card" method="post" action="/save">
- <label>Jellyfin API 키 (Jellyfin → 대시보드 → API 키 → +)</label>
+ <label>Jellyfin API 키 (Jellyfin → 대시보드 → API 키 → +) — <b>{key_note}</b></label>
  <input type="password" name="api_key" value="{api_key}" placeholder="여기에 API 키 붙여넣기">
  <div class="row">
   <div><label>실행 주기 (분)</label><input type="number" min="1" name="interval_min" value="{interval_min}"></div>
@@ -223,10 +229,12 @@ class Handler(BaseHTTPRequestHandler):
         if cfg.get("enabled", True):
             nxt = datetime.fromtimestamp(state["next_run"]).strftime("%H:%M:%S")
         body = PAGE.format(
-            message=f'<div class="msg">{esc(message)}</div>' if message else "",
+            message=(f'<div class="msg">{esc(message)}</div>' if message else "")
+                    + (f'<div class="msg">⚠ {esc(state["error"])}</div>' if state["error"] else ""),
             status="정리 중..." if state["running"] else ("대기 중" if cfg.get("enabled", True) else "자동 실행 꺼짐"),
             last=esc(state["last_run"] or "-"), next=nxt,
-            api_key=esc(cfg["api_key"]), interval_min=esc(cfg["interval_min"]),
+            api_key=esc(cfg["api_key"]),
+            key_note=("저장됨 ✔ (바꿀 때만 다시 입력)" if cfg["api_key"] else "아직 없음"), interval_min=esc(cfg["interval_min"]),
             min_age=esc(cfg["min_age"]), movie_lib=esc(cfg["movie_lib"]), show_lib=esc(cfg["show_lib"]),
             enabled="checked" if cfg.get("enabled", True) else "",
             url=esc(cfg["url"]), map=esc(cfg["map"]), target=esc(cfg["target"]),
@@ -265,9 +273,13 @@ class Handler(BaseHTTPRequestHandler):
                 if f(k):
                     cfg[k] = f(k)
             cfg["enabled"] = "enabled" in form
-            save_config(cfg)
+            try:
+                save_config(cfg)
+            except OSError as e:
+                self._redirect(f"❌ 저장 실패: {e}")
+                return
             state["next_run"] = time.time() + cfg["interval_min"] * 60
-            self._redirect("저장했습니다.")
+            self._redirect("저장했습니다. 다음부터는 API 키를 다시 넣을 필요가 없습니다.")
         elif path == "/run":
             trigger.set()
             self._redirect("정리를 시작했습니다. 잠시 뒤 새로고침하세요.")
@@ -280,7 +292,25 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect()
 
 
+def drop_privileges():
+    """root로 시작했으면 설정 폴더 권한을 맞춘 뒤 umbrel 사용자(1000)로 바꿈"""
+    if os.getuid() != 0:
+        return
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    for root, dirs, files in os.walk(CONFIG_DIR):
+        for name in [root] + [os.path.join(root, x) for x in dirs + files]:
+            try:
+                os.chown(name, 1000, 1000)
+            except OSError:
+                pass
+    os.setgroups([])
+    os.setgid(1000)
+    os.setuid(1000)
+    os.environ["HOME"] = "/tmp"
+
+
 if __name__ == "__main__":
+    drop_privileges()
     if not os.path.exists(CONFIG_PATH):
         try:
             save_config(load_config())

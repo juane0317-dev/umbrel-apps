@@ -9,7 +9,6 @@ services:
 
   server:
     image: python:3.12-alpine
-    user: "1000:1000"
     init: true
     restart: on-failure
     working_dir: /app
@@ -17,6 +16,7 @@ services:
     environment:
       LANG: C.UTF-8
       PYTHONIOENCODING: utf-8
+      TZ: KST-9
     volumes:
       - ${APP_DATA_DIR}/server.py:/app/server.py:ro
       - ${APP_DATA_DIR}/jellyfin_sort.py:/app/jellyfin_sort.py:ro
