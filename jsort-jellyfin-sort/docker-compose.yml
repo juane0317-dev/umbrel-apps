@@ -1,0 +1,24 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # <app-id>_<서비스이름>_1
+      APP_HOST: jsort-jellyfin-sort_server_1
+      APP_PORT: 8080
+
+  server:
+    image: python:3.12-alpine
+    user: "1000:1000"
+    init: true
+    restart: on-failure
+    working_dir: /app
+    command: ["python3", "-u", "/app/server.py"]
+    environment:
+      LANG: C.UTF-8
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - ${APP_DATA_DIR}/server.py:/app/server.py:ro
+      - ${APP_DATA_DIR}/jellyfin_sort.py:/app/jellyfin_sort.py:ro
+      - ${APP_DATA_DIR}/data:/config
+      - ${UMBREL_ROOT}/home/Downloads:/data
