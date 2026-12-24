@@ -18,7 +18,8 @@ services:
       PYTHONIOENCODING: utf-8
       TZ: KST-9
     volumes:
-      - ${APP_DATA_DIR}/server.py:/app/server.py:ro
-      - ${APP_DATA_DIR}/jellyfin_sort.py:/app/jellyfin_sort.py:ro
+      # Umbrel은 업데이트 때 hooks 폴더 등 정해진 파일만 복사하므로 .py는 hooks에 둡니다
+      - ${APP_DATA_DIR}/hooks/server.py:/app/server.py:ro
+      - ${APP_DATA_DIR}/hooks/jellyfin_sort.py:/app/jellyfin_sort.py:ro
       - ${APP_DATA_DIR}/data:/config
       - ${UMBREL_ROOT}/home/Downloads:/data
