@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>자막 번역</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--text:#1d1f21;--dim:#666b70;--line:#e2e2de;--accent:#0b6e8f;--on:#fff;--bad:#b3261e;--good:#1f7a3d}
+@media(prefers-color-scheme:dark){:root{--bg:#141618;--card:#1d2023;--text:#eceded;--dim:#9ba1a6;--line:#31353a;--accent:#5bb8d6;--on:#0d1b20;--bad:#ff8a80;--good:#7fd39a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+main{max-width:760px;margin:0 auto;padding:24px 16px 96px}
+h1{font-size:24px;margin:0 0 16px}
+nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px}
+nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);padding:10px 14px}
+nav button[aria-selected=true]{color:var(--text);border-color:var(--accent);font-weight:600}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:8px 14px;white-space:nowrap}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--on);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=search],input[type=password],select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);flex:none}
+.row{display:flex;gap:8px;align-items:center}
+.card,ul.list{background:var(--card);border:1px solid var(--line);border-radius:12px}
+.card{padding:16px;margin-bottom:16px}
+ul.list{list-style:none;margin:0 0 16px;padding:0}
+ul.list li{display:flex;gap:12px;align-items:center;padding:12px 16px;border-top:1px solid var(--line)}
+ul.list li:first-child{border-top:0}
+ul.list label{display:flex;gap:12px;align-items:center;flex:1;min-width:0;cursor:pointer}
+.grow{flex:1;min-width:0;overflow-wrap:anywhere}
+small,.dim{color:var(--dim);font-size:14px}
+.bad{color:var(--bad)}.good{color:var(--good)}
+h2{font-size:16px;margin:24px 0 8px}
+progress{width:100%;height:8px;accent-color:var(--accent);margin-top:8px}
+#bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px}
+#bar div{max-width:728px;margin:0 auto}
+fieldset{border:0;padding:0;margin:0 0 16px}legend,.label{font-weight:600;margin-bottom:6px;display:block}
+.dirs label{display:flex;gap:10px;align-items:center;padding:5px 0}.dirs .sub{padding-left:28px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>자막 번역</h1>
+<nav role="tablist">
+<button role="tab" data-tab="videos">영상</button><button role="tab" data-tab="history">기록</button><button role="tab" data-tab="settings">설정</button>
+</nav>
+<p id="error" class="bad" role="alert" hidden></p>
+
+<section id="videos">
+  <div id="now" class="card" hidden></div>
+  <div class="row" style="margin-bottom:16px"><input id="search" type="search" placeholder="제목 검색" aria-label="제목 검색"><button id="scan">새로고침</button></div>
+  <p id="status" class="dim"></p>
+  <ul id="ready" class="list"></ul>
+  <details><summary id="othersum" class="dim"></summary><ul id="others" class="list" style="margin-top:8px"></ul></details>
+</section>
+
+<section id="history" hidden><p id="total"></p><ul id="rows" class="list"></ul></section>
+
+<section id="settings" hidden><form id="form" class="card">
+  <fieldset><label class="label" for="key">Anthropic API 키</label><input id="key" type="password" autocomplete="off"><small>이 서버에만 저장되고 화면에 다시 표시되지 않습니다.</small></fieldset>
+  <fieldset><label class="label" for="model">번역 모델</label><select id="model"></select></fieldset>
+  <fieldset class="dirs"><legend>번역할 폴더</legend><div id="dirs"></div><small>고른 폴더의 영상만 목록에 나옵니다. 개인 영상 폴더는 고르지 마세요.</small></fieldset>
+  <button class="primary" id="save">저장</button> <span id="saved" class="good" role="status"></span>
+</form></section>
+</main>
+<div id="bar" hidden><div class="row"><span id="picked" class="grow"></span><button id="go" class="primary">번역하기</button></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const won = n => '$' + n.toFixed(2);
+const chosen = new Set();
+let S = null, tab = '', listKey = '';
+
+async function api(path, body) {
+  const r = await fetch('api/' + path, body ? {method: 'POST', headers: {'X-Subko': '1', 'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error);
+  return j;
+}
+function fail(e) { $('error').textContent = e ? (e.message || '연결이 끊겼습니다.') : ''; $('error').hidden = !e; }
+async function act(path, body) { try { fail(); await api(path, body); await load(); return true; } catch (e) { fail(e); return false; } }
+
+function show(name) {
+  tab = name;
+  for (const s of ['videos', 'history', 'settings']) $(s).hidden = s !== name;
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === name));
+  if (name === 'settings') fillSettings();
+  bar();
+}
+function bar() {
+  $('bar').hidden = tab !== 'videos' || !chosen.size;
+  const avg = S && S.history.average;
+  $('picked').textContent = `${chosen.size}편 선택` + (avg ? ` · 약 ${won(avg * chosen.size)}` : '');
+}
+function draw() {
+  const c = S.current, q = $('search').value.trim().normalize('NFC').toLowerCase();
+  const busy = new Set([...S.queue, ...(c ? [c.name] : [])]);
+  const now = $('now'); now.hidden = !busy.size; now.replaceChildren();
+  if (c) now.append(el('div', {}, el('strong', {textContent: c.title}), el('div', {className: 'dim', textContent: c.total ? `번역 중 ${c.done} / ${c.total}줄` : '자막을 읽는 중'}),
+    el('progress', c.total ? {max: c.total, value: c.done} : {})));
+  for (const n of S.queue) now.append(el('div', {className: 'row', style: 'margin-top:12px'}, el('span', {className: 'grow', textContent: '대기: ' + n.split('/').pop().replace(/\.[^.]+$/, '')}),
+    el('button', {textContent: '취소', onclick: () => act('cancel', {name: n})})));
+
+  for (const n of chosen) if (busy.has(n) || !S.items.some(i => i.name === n && i.ok)) chosen.delete(n);
+  const match = S.items.filter(i => i.name.normalize('NFC').toLowerCase().includes(q));
+  const ready = match.filter(i => i.ok && !busy.has(i.name)), others = match.filter(i => !i.ok);
+  $('scan').disabled = S.scan.running;
+  $('status').textContent = S.scan.error || (!S.settings.dirs.length ? '설정에서 번역할 폴더를 먼저 고르세요.' : S.scan.running ? '영상을 확인하는 중입니다...'
+    : ready.length ? `번역할 수 있는 영상 ${ready.length}편` : '번역할 수 있는 영상이 없습니다.');
+  const key = JSON.stringify([ready, others, S.failed]);
+  if (key !== listKey) {
+    listKey = key;
+    $('ready').hidden = !ready.length;
+    $('ready').replaceChildren(...ready.map(i => {
+      const box = el('input', {type: 'checkbox', checked: chosen.has(i.name), onchange: e => { e.target.checked ? chosen.add(i.name) : chosen.delete(i.name); bar(); }});
+      return el('li', {}, el('label', {}, box, el('span', {className: 'grow'}, i.title, el('br'),
+        S.failed[i.name] ? el('small', {className: 'bad', textContent: '실패: ' + S.failed[i.name]}) : el('small', {textContent: i.why}))));
+    }));
+    $('others').parentElement.hidden = !others.length;
+    $('othersum').textContent = `번역하지 않는 영상 ${others.length}편`;
+    $('others').replaceChildren(...others.map(i => el('li', {}, el('span', {className: 'grow'}, i.title, el('br'), el('small', {textContent: i.why})))));
+  }
+  const h = S.history;
+  $('total').textContent = h.rows.length ? `예상 비용 합계 ${won(h.total)}. 정확한 금액은 Claude Console에서 확인하세요.` : '아직 번역 기록이 없습니다.';
+  $('rows').hidden = !h.rows.length;
+  $('rows').replaceChildren(...h.rows.map(r => el('li', {}, el('span', {className: 'grow'}, r.title, el('br'),
+    el('small', {textContent: `${r.at} · ${(S.models[r.model] || r.model).split(' (')[0]}` + (r.ok ? ` · ${r.lines}줄` : '')}),
+    ...(r.ok ? [] : [el('br'), el('small', {className: 'bad', textContent: '실패: ' + r.note})])), el('span', {textContent: won(r.cost)}))));
+  bar();
+}
+function fillSettings() {
+  const s = S.settings;
+  $('key').value = ''; $('key').placeholder = s.has_key ? '저장됨 (바꿀 때만 입력)' : 'sk-ant-...';
+  $('model').replaceChildren(...Object.entries(S.models).map(([v, t]) => el('option', {value: v, textContent: t, selected: v === s.model})));
+  $('dirs').replaceChildren(...s.all_dirs.map(d => el('label', {className: d.includes('/') ? 'sub' : ''}, el('input', {type: 'checkbox', value: d, checked: s.dirs.includes(d)}), d.split('/').pop())));
+  $('saved').textContent = '';
+}
+async function load() {
+  S = await api('state');
+  if (!tab) show(S.settings.has_key && S.settings.dirs.length ? 'videos' : 'settings');
+  draw();
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => { fail(); show(b.dataset.tab); });
+$('search').oninput = draw;
+$('scan').onclick = () => act('scan', {});
+$('go').onclick = async () => {
+  const model = S.models[S.settings.model].split(' (')[0], avg = S.history.average;
+  if (!confirm(`${chosen.size}편을 ${model}로 번역합니다.` + (avg ? ` 지금까지 평균으로 약 ${won(avg * chosen.size)}입니다.` : ' API 비용이 나갑니다.'))) return;
+  if (await act('translate', {names: [...chosen]})) { chosen.clear(); bar(); }
+};
+$('form').onsubmit = async e => {
+  e.preventDefault(); $('save').disabled = true; $('saved').textContent = '';
+  const dirs = [...$('dirs').querySelectorAll(':checked')].map(c => c.value);
+  if (await act('settings', {api_key: $('key').value, model: $('model').value, dirs})) { fillSettings(); $('saved').textContent = '저장했습니다.'; }
+  $('save').disabled = false;
+};
+(async function loop() { try { await load(); if ($('error').textContent === '연결이 끊겼습니다.') fail(); } catch { fail(new Error('연결이 끊겼습니다.')); } setTimeout(loop, 2000); })();
+</script>
+</body>
+</html>
