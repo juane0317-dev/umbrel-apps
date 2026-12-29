@@ -4,22 +4,28 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
 
 import subko
 
 CONFIG = subko.STATE_FILE.with_name("config.json")
 PAGE = Path(__file__).with_name("index.html")
-MODELS = {"claude-sonnet-5-6": "Sonnet 5.6 (절반 비용)", "claude-opus-5-6": "Opus 5.6 (최고 품질)"}
+FILES = subko.STATE_FILE.with_name("files")
+MAX_UPLOAD = 5_000_000
+MODELS = {"claude-haiku-5-5": "Haiku 5.5 (가장 저렴)", "claude-sonnet-5-6": "Sonnet 5.6 (절반 비용)", "claude-opus-5-6": "Opus 5.6 (최고 품질)"}
 
 lock = threading.RLock()
 work = threading.Condition(lock)
 config = {"api_key": "", "model": "claude-sonnet-5-6", "dirs": []}
 items = {}      # 이름 -> {"name", "title", "ok", "why"}
 queue = []      # 기다리는 이름
+stopping = False
 current = None  # {"name", "title", "done", "total"}
 failed = {}     # 이름 -> 실패 이유 (이번 실행 동안)
 scan = {"running": False, "at": 0, "error": ""}
@@ -87,34 +93,110 @@ def do_scan():
         scan.update(running=False, at=time.time(), error=error)
 
 
+# ---------- 직접 올린 자막 ----------
+# files/<번호>.json(이름과 줄 수), <번호>.src(올린 그대로), <번호>.ko.srt(번역한 것)
+
+def file_id(name):
+    found = re.fullmatch(r"file:([0-9a-f]{16})", name if isinstance(name, str) else "")
+    return found[1] if found and (FILES / f"{found[1]}.json").is_file() else None
+
+
+def file_info(fid):
+    return json.loads((FILES / f"{fid}.json").read_text("utf-8"))
+
+
+def list_files():
+    out = []
+    for p in FILES.glob("*.json"):
+        try:
+            out.append({**file_info(p.stem), "name": f"file:{p.stem}", "done": (FILES / f"{p.stem}.ko.srt").is_file()})
+        except (OSError, ValueError):
+            pass
+    return sorted(out, key=lambda f: f["at"], reverse=True)
+
+
+def out_name(title):
+    """Movie.en.srt -> Movie.ko.srt"""
+    stem = re.sub(r"\.srt$", "", title, flags=re.I)
+    stem = re.sub(r"[._ -](en|eng|english|ja|jp|jpn|japanese|zh|chi|chs|cht|chinese|es|spa|fr|fre|de|ger|ru|rus)$", "", stem, flags=re.I)
+    return stem + ".ko.srt"
+
+
+def title_of(name):
+    fid = file_id(name)
+    return file_info(fid)["title"] if fid else Path(name).stem
+
+
+def upload(title, data):
+    """(번호, 오류)"""
+    title = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", title).strip()[:200]
+    if not title.lower().endswith(".srt"):
+        return None, "srt 파일만 넣을 수 있습니다."
+    text = subko.decode_any(data)
+    cues = subko.parse_srt(text, True)
+    if not cues:
+        return None, "srt 자막이 아니거나 비어 있습니다."
+    if subko.is_korean("\n".join(c[2] for c in cues)):
+        return None, "이미 한국어 자막입니다."
+    fid = secrets.token_hex(8)
+    FILES.mkdir(exist_ok=True)
+    (FILES / f"{fid}.src").write_bytes(data)
+    info = {"title": title, "lines": len(cues), "at": time.time()}
+    (FILES / f"{fid}.json").write_text(json.dumps(info, ensure_ascii=False), "utf-8")
+    return f"file:{fid}", ""
+
+
+def translate_file(fid, progress):
+    title, target = file_info(fid)["title"], FILES / f"{fid}.ko.srt"
+    cues = subko.parse_srt(subko.decode_any((FILES / f"{fid}.src").read_bytes()), True)
+    return run(title, re.sub(r"\.srt$", "", title, flags=re.I), "올린 파일", cues, target, progress)
+
+
+def run(name, title, why, cues, target, progress):
+    """번역해서 저장하고 기록을 남긴다. (저장한 줄 수, 실패 이유)"""
+    translator, saved, note = None, 0, ""
+    if target.exists():  # 요금을 쓰기 전에 확인한다
+        return 0, "한국어 자막 파일이 이미 있습니다."
+    try:
+        translator = subko.Translator()
+        result = translator.translate(title, cues, progress)
+        subko.write_srt(target, result)
+        translator.forget()
+        saved = len(result)
+        note = f"{translator.left}줄은 원문 그대로" if translator.left else ""
+    except FileExistsError:
+        note = "한국어 자막 파일이 이미 있습니다."
+    except subko.Stopped:
+        note = "멈췄습니다. 다시 번역하면 이어서 합니다."
+    except Exception as e:
+        note = str(e) or repr(e)
+    if translator and (saved or translator.tokens_in):
+        subko.add_history(name, why, saved > 0, saved, (translator.tokens_in, translator.tokens_out), note, translator.cost)
+    return saved, "" if saved else note
+
+
 def translate(name):
     """성공하면 빈 문자열, 실패하면 이유를 돌려준다."""
+    def progress(done, total):
+        with lock:
+            current.update(done=done, total=total)
+            if stopping:
+                raise subko.Stopped
+
+    if fid := file_id(name):
+        return translate_file(fid, progress)[1]
     video = (root() / name).resolve()
     if root() not in video.parents or not video.is_file():
         return "파일이 없습니다. 목록을 새로고침하세요."
     sidecars = next((s for v, s in subko.find_videos([video.parent]) if v == video), [])
-    translator, source, why, saved, note = None, None, "", 0, ""
-
-    def progress(done, total):
-        with lock:
-            current.update(done=done, total=total)
-
     try:
         source, why = subko.inspect(video, sidecars)
         if not source:
             return why
         cues = subko.load_cues(video, source)
-        progress(0, len(cues))
-        translator = subko.Translator()
-        result = translator.translate(video.stem, cues, progress)
-        subko.write_srt(video.with_name(video.stem + ".ko.srt"), result)
-        saved = len(result)
-    except FileExistsError:
-        note = "한국어 자막 파일이 이미 있습니다."
     except Exception as e:
-        note = str(e) or repr(e)
-    if translator:
-        subko.add_history(name, why, saved > 0, saved, (translator.tokens_in, translator.tokens_out), note)
+        return str(e) or repr(e)
+    saved, note = run(name, video.stem, why, cues, video.with_name(video.stem + ".ko.srt"), progress)
     with lock:
         if name in items and saved:
             items[name].update(ok=False, why="번역 완료")
@@ -122,13 +204,14 @@ def translate(name):
 
 
 def worker():
-    global current
+    global current, stopping
     while True:
         with work:
             while not queue:
                 work.wait()
             name = queue.pop(0)
-            current = {"name": name, "title": Path(name).stem, "done": 0, "total": 0}
+            stopping = False
+            current = {"name": name, "title": title_of(name), "done": 0, "total": 0}
             subko.MODEL = config["model"]
             os.environ["ANTHROPIC_API_KEY"] = config["api_key"]
         subko.log(f"번역 시작: {name}")
@@ -152,14 +235,15 @@ def history():
     costs = [float(r["예상비용($)"] or 0) for r in rows]
     done = [c for c, r in zip(costs, rows) if r["결과"] == "완료"]
     return {"total": sum(costs), "average": sum(done) / len(done) if done else None,
-            "rows": [{"at": r["시각"], "ok": r["결과"] == "완료", "title": Path(r["영상"]).stem,
+            "rows": [{"at": r["시각"], "ok": r["결과"] == "완료", "title": re.sub(r"\.\w{2,4}$", "", Path(r["영상"]).name),
                       "model": r["모델"], "lines": r["줄수"], "cost": c, "note": r["비고"]}
                      for r, c in zip(rows, costs)][::-1][:100]}
 
 
 def snapshot():
     with lock:
-        return {"items": list(items.values()), "queue": list(queue), "current": current and dict(current),
+        return {"items": list(items.values()), "queue": list(queue), "current": current and {**current, "stopping": stopping},
+                "titles": {n: title_of(n) for n in queue}, "files": list_files(),
                 "failed": dict(failed), "scan": dict(scan), "history": history(), "models": MODELS,
                 "settings": {"has_key": bool(config["api_key"]), "model": config["model"],
                              "dirs": config["dirs"], "all_dirs": all_dirs()}}
@@ -181,8 +265,8 @@ def api_settings(body):
     key, model, dirs = str(body.get("api_key") or "").strip(), body.get("model"), body.get("dirs")
     if model not in MODELS:
         return "모델을 고르세요."
-    if not isinstance(dirs, list) or not dirs or not set(dirs) <= set(all_dirs()):
-        return "번역할 폴더를 하나 이상 고르세요."
+    if not isinstance(dirs, list) or not set(dirs) <= set(all_dirs()):
+        return "없는 폴더가 있습니다. 화면을 새로고침하세요."
     if key and (error := check_key(key, model)):
         return error
     with lock:
@@ -200,8 +284,9 @@ def api_translate(body):
     with work:
         if not config["api_key"]:
             return "설정에서 API 키를 먼저 넣으세요."
-        if not isinstance(names, list) or not names or not all(n in items and items[n]["ok"] for n in names):
-            return "번역할 수 없는 영상이 있습니다. 목록을 새로고침하세요."
+        if not isinstance(names, list) or not names or not all(
+                file_id(n) or (n in items and items[n]["ok"]) for n in names):
+            return "번역할 수 없는 것이 있습니다. 목록을 새로고침하세요."
         for n in names:
             if n not in queue and not (current and current["name"] == n):
                 failed.pop(n, None)
@@ -211,9 +296,27 @@ def api_translate(body):
 
 
 def api_cancel(body):
+    """기다리는 것은 빼고, 번역 중인 것은 지금 묻고 있는 묶음까지만 하고 멈춘다."""
+    global stopping
     with lock:
         if body.get("name") in queue:
             queue.remove(body["name"])
+        elif current and current["name"] == body.get("name"):
+            stopping = True
+    return ""
+
+
+def api_remove(body):
+    with lock:
+        name = body.get("name")
+        fid = file_id(name)
+        if not fid:
+            return "없는 파일입니다."
+        if name in queue or (current and current["name"] == name):
+            return "번역 중인 파일은 지울 수 없습니다."
+        for end in (".json", ".src", ".ko.srt"):
+            (FILES / (fid + end)).unlink(missing_ok=True)
+        failed.pop(name, None)
     return ""
 
 
@@ -223,7 +326,7 @@ def api_scan(body):
 
 
 POST = {"/api/settings": api_settings, "/api/translate": api_translate,
-        "/api/cancel": api_cancel, "/api/scan": api_scan}
+        "/api/cancel": api_cancel, "/api/remove": api_remove, "/api/scan": api_scan}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -242,6 +345,18 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, PAGE.read_bytes(), "text/html")
         elif path == "/api/state":
             self.reply(200, snapshot())
+        elif path == "/api/file":
+            fid = file_id("file:" + parse_qs(urlsplit(self.path).query).get("id", [""])[0])
+            target = FILES / f"{fid}.ko.srt"
+            if not fid or not target.is_file():
+                return self.reply(404, {"error": "없는 파일입니다."})
+            data = b"\xef\xbb\xbf" + target.read_bytes()  # 윈도우 재생기에서 한글이 깨지지 않게
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-subrip; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(out_name(file_info(fid)["title"]), safe=""))
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.reply(404, {"error": "없는 주소입니다."})
 
@@ -249,6 +364,14 @@ class Handler(BaseHTTPRequestHandler):
         # 다른 사이트가 몰래 번역을 시작시키지 못하게, 일반 폼으로는 보낼 수 없는 헤더를 요구한다
         if self.headers.get("X-Subko") != "1":
             return self.reply(403, {"error": "허용되지 않은 요청입니다."})
+        if self.path.split("?")[0] == "/api/upload":
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size <= MAX_UPLOAD:
+                self.close_connection = True
+                return self.reply(400, {"error": "파일이 비어 있거나 너무 큽니다 (5MB까지)."})
+            title = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+            name, error = upload(title, self.rfile.read(size))
+            return self.reply(400 if error else 200, {"error": error, "name": name})
         action = POST.get(self.path)
         if not action:
             return self.reply(404, {"error": "없는 주소입니다."})

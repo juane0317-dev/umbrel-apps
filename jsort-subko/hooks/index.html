@@ -37,6 +37,9 @@ progress{width:100%;height:8px;accent-color:var(--accent);margin-top:8px}
 #bar div{max-width:728px;margin:0 auto}
 fieldset{border:0;padding:0;margin:0 0 16px}legend,.label{font-weight:600;margin-bottom:6px;display:block}
 .dirs label{display:flex;gap:10px;align-items:center;padding:5px 0}.dirs .sub{padding-left:28px}
+#drop{border:2px dashed var(--line);text-align:center;padding:28px 16px}#drop button{margin-top:14px}#drop.over{border-color:var(--accent)}
+a.btn{border:1px solid var(--accent);color:var(--accent);border-radius:8px;padding:8px 14px;text-decoration:none;white-space:nowrap}
+#filelist li{flex-wrap:wrap}#filelist .grow{min-width:180px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -44,16 +47,21 @@ fieldset{border:0;padding:0;margin:0 0 16px}legend,.label{font-weight:600;margin
 <main>
 <h1>자막 번역</h1>
 <nav role="tablist">
-<button role="tab" data-tab="videos">영상</button><button role="tab" data-tab="history">기록</button><button role="tab" data-tab="settings">설정</button>
+<button role="tab" data-tab="videos">영상</button><button role="tab" data-tab="files">파일</button><button role="tab" data-tab="history">기록</button><button role="tab" data-tab="settings">설정</button>
 </nav>
 <p id="error" class="bad" role="alert" hidden></p>
 
+<div id="now" class="card" hidden></div>
 <section id="videos">
-  <div id="now" class="card" hidden></div>
   <div class="row" style="margin-bottom:16px"><input id="search" type="search" placeholder="제목 검색" aria-label="제목 검색"><button id="scan">새로고침</button></div>
   <p id="status" class="dim"></p>
   <ul id="ready" class="list"></ul>
   <details><summary id="othersum" class="dim"></summary><ul id="others" class="list" style="margin-top:8px"></ul></details>
+</section>
+
+<section id="files" hidden>
+  <div id="drop" class="card"><strong>영어 자막(srt)을 여기에 놓으세요</strong><div class="dim">Movie.en.srt를 넣으면 Movie.ko.srt를 받을 수 있습니다.</div><button id="choose">파일 고르기</button><input id="file" type="file" accept=".srt" multiple hidden></div>
+  <ul id="filelist" class="list"></ul>
 </section>
 
 <section id="history" hidden><p id="total"></p><ul id="rows" class="list"></ul></section>
@@ -85,7 +93,7 @@ async function act(path, body) { try { fail(); await api(path, body); await load
 
 function show(name) {
   tab = name;
-  for (const s of ['videos', 'history', 'settings']) $(s).hidden = s !== name;
+  for (const s of ['videos', 'files', 'history', 'settings']) $(s).hidden = s !== name;
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === name));
   if (name === 'settings') fillSettings();
   bar();
@@ -100,8 +108,9 @@ function draw() {
   const busy = new Set([...S.queue, ...(c ? [c.name] : [])]);
   const now = $('now'); now.hidden = !busy.size; now.replaceChildren();
   if (c) now.append(el('div', {}, el('strong', {textContent: c.title}), el('div', {className: 'dim', textContent: c.total ? `번역 중 ${c.done} / ${c.total}줄` : '자막을 읽는 중'}),
-    el('progress', c.total ? {max: c.total, value: c.done} : {})));
-  for (const n of S.queue) now.append(el('div', {className: 'row', style: 'margin-top:12px'}, el('span', {className: 'grow', textContent: '대기: ' + n.split('/').pop().replace(/\.[^.]+$/, '')}),
+    el('progress', c.total ? {max: c.total, value: c.done} : {}),
+    el('button', {textContent: c.stopping ? '멈추는 중' : '멈추기', disabled: c.stopping, style: 'margin-top:8px', onclick: () => act('cancel', {name: c.name})})));
+  for (const n of S.queue) now.append(el('div', {className: 'row', style: 'margin-top:12px'}, el('span', {className: 'grow', textContent: '대기: ' + S.titles[n]}),
     el('button', {textContent: '취소', onclick: () => act('cancel', {name: n})})));
 
   for (const n of chosen) if (busy.has(n) || !S.items.some(i => i.name === n && i.ok)) chosen.delete(n);
@@ -123,13 +132,48 @@ function draw() {
     $('othersum').textContent = `번역하지 않는 영상 ${others.length}편`;
     $('others').replaceChildren(...others.map(i => el('li', {}, el('span', {className: 'grow'}, i.title, el('br'), el('small', {textContent: i.why})))));
   }
+  drawFiles(busy);
   const h = S.history;
   $('total').textContent = h.rows.length ? `예상 비용 합계 ${won(h.total)}. 정확한 금액은 Claude Console에서 확인하세요.` : '아직 번역 기록이 없습니다.';
   $('rows').hidden = !h.rows.length;
   $('rows').replaceChildren(...h.rows.map(r => el('li', {}, el('span', {className: 'grow'}, r.title, el('br'),
     el('small', {textContent: `${r.at} · ${(S.models[r.model] || r.model).split(' (')[0]}` + (r.ok ? ` · ${r.lines}줄` : '')}),
-    ...(r.ok ? [] : [el('br'), el('small', {className: 'bad', textContent: '실패: ' + r.note})])), el('span', {textContent: won(r.cost)}))));
+    ...(r.note ? [el('br'), el('small', {className: r.ok ? '' : 'bad', textContent: (r.ok ? '' : '실패: ') + r.note})] : [])), el('span', {textContent: won(r.cost)}))));
   bar();
+}
+let filesKey = '';
+function drawFiles(busy) {
+  const key = JSON.stringify([S.files, S.failed, [...busy]]);
+  if (key === filesKey) return;
+  filesKey = key;
+  $('filelist').hidden = !S.files.length;
+  $('filelist').replaceChildren(...S.files.map(f => {
+    const on = busy.has(f.name), bad = S.failed[f.name];
+    const note = on ? '번역 중이거나 기다리는 중' : f.done ? '번역 완료' : bad || '아직 번역하지 않음';
+    const kids = [el('span', {className: 'grow'}, f.title, el('br'), el('small', {className: !on && !f.done && bad ? 'bad' : '', textContent: f.lines + '줄 · ' + note}))];
+    if (f.done) kids.push(el('a', {className: 'btn', href: 'api/file?id=' + f.name.slice(5), textContent: '받기'}));
+    if (!on && !f.done) kids.push(el('button', {textContent: bad ? '이어서 하기' : '번역하기', onclick: () => act('translate', {names: [f.name]})}));
+    if (!on) kids.push(el('button', {textContent: '삭제', onclick: () => { if (confirm(f.title + '을(를) 목록에서 지울까요?')) act('remove', {name: f.name}); }}));
+    return el('li', {}, ...kids);
+  }));
+}
+async function sendFiles(list) {
+  const files = [...list];
+  if (!files.length) return;
+  fail();
+  if (!S.settings.has_key) return fail(new Error('설정에서 API 키를 먼저 넣으세요.'));
+  if (!confirm(files.length + '개를 ' + S.models[S.settings.model].split(' (')[0] + '로 번역합니다. API 비용이 나갑니다.')) return;
+  const names = [], errors = [];
+  for (const f of files) {
+    if (f.size > 5e6) { errors.push(f.name + ': 너무 큽니다 (5MB까지).'); continue; }
+    try {
+      const r = await fetch('api/upload?name=' + encodeURIComponent(f.name.normalize('NFC')), {method: 'POST', headers: {'X-Subko': '1'}, body: f});
+      const j = await r.json();
+      if (r.ok) names.push(j.name); else errors.push(f.name + ': ' + j.error);
+    } catch { errors.push(f.name + ': 올리지 못했습니다.'); }
+  }
+  if (names.length) await act('translate', {names});
+  if (errors.length) fail(new Error(errors.join(' / ')));
 }
 function fillSettings() {
   const s = S.settings;
@@ -140,10 +184,15 @@ function fillSettings() {
 }
 async function load() {
   S = await api('state');
-  if (!tab) show(S.settings.has_key && S.settings.dirs.length ? 'videos' : 'settings');
+  if (!tab) show(!S.settings.has_key ? 'settings' : S.settings.dirs.length ? 'videos' : 'files');
   draw();
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => { fail(); show(b.dataset.tab); });
+$('choose').onclick = () => $('file').click();
+$('file').onchange = async e => { await sendFiles(e.target.files); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('drop').classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); show('files'); sendFiles(e.dataTransfer.files); });
 $('search').oninput = draw;
 $('scan').onclick = () => act('scan', {});
 $('go').onclick = async () => {

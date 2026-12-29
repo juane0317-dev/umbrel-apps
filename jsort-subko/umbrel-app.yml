@@ -4,11 +4,11 @@ name: 자막 번역
 tagline: 영어 자막을 골라 한국어로 번역
 icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/jellyfin.svg
 category: media
-version: "1.0.0"
+version: "1.1.0"
 port: 4790
 description: >-
   Downloads 폴더의 영상 중 한국어 자막이 없는 것을 찾아 보여주고, 고른 영상의 영어 자막을
-  Claude로 번역해 영상 옆에 .ko.srt 파일로 저장합니다. 번역에는 Anthropic API 키가 필요하고
+  Claude로 번역해 영상 옆에 .ko.srt 파일로 저장합니다. srt 파일을 직접 넣어 번역할 수도 있습니다. 번역에는 Anthropic API 키가 필요하고
   쓴 만큼 요금이 나갑니다. 처음 실행할 때는 필요한 프로그램을 받느라 몇 분 걸립니다.
 developer: 개인
 website: https://jellyfin.org
@@ -17,7 +17,9 @@ submission: https://jellyfin.org
 repo: https://jellyfin.org
 support: https://jellyfin.org
 gallery: []
-releaseNotes: ""
+releaseNotes: >-
+  srt 파일을 직접 넣어 번역하고 받을 수 있습니다. 끊기거나 멈춘 번역은 이어서 합니다.
+  번역 모델에 Haiku 5.5를 추가했습니다.
 dependencies: []
 path: ""
 defaultUsername: ""

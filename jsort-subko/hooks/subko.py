@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -28,8 +29,8 @@ RUN_AT = os.environ.get("RUN_AT") or "05:00"
 MIN_AGE_MIN = int(os.environ.get("MIN_AGE_MIN") or 60)
 MAX_ATTEMPTS = 2
 # 100만 토큰당 달러 (입력, 출력). 2026-12 기준이며 기록의 예상 비용 계산에만 쓴다.
-PRICES = {"claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10)}
-CHUNK = 80
+PRICES = {"claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-haiku-5-5": (0.1, 0.5)}
+CHUNK, CHUNK_MIN = 80, 50  # 이 사이에서 자막이 가장 오래 비는 곳(장면이 바뀌는 곳)에서 끊는다
 CONTEXT = 15
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts", ".webm", ".wmv"}
@@ -50,6 +51,10 @@ class StopRun(Exception):
     """API 키, 잔액, 연결 문제. 이번 실행 전체를 멈춘다."""
 
 
+class Stopped(Exception):
+    """사용자가 멈춤. 번역한 데까지는 남아 있어 이어서 할 수 있다."""
+
+
 def log(msg):
     print(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
@@ -67,6 +72,27 @@ def decode(data: bytes) -> str:
     return data.decode("utf-8", "replace")
 
 
+def decode_any(data: bytes) -> str:
+    """직접 올린 자막용. 영어가 아닌 자막도 글자가 깨지지 않게 읽는다."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    high = sum(b >= 0x80 for b in data)
+    if high <= 0.5 * len(re.findall(rb"[A-Za-z]", data)):
+        return data.decode("cp1252", "replace")
+    for enc, chars, share in (("cp932", r"[ぁ-ヾ]", 0.1), ("cp949", r"[가-힣]", 0.4), ("gb18030", "", 0), ("big5", "", 0)):
+        try:
+            text = data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if not chars or len(re.findall(chars, text)) > high * share:
+            return text
+    return data.decode("cp1251", "replace")
+
+
 def is_korean(text: str) -> bool:
     hangul = len(re.findall(r"[가-힣]", text))
     latin = len(re.findall(r"[A-Za-z]", text))
@@ -82,7 +108,7 @@ def is_english(text: str) -> bool:
 TIME = re.compile(r"(\d+:\d\d:\d\d[,.]\d{1,3})\s*-->\s*(\d+:\d\d:\d\d[,.]\d{1,3})")
 
 
-def parse_srt(text: str):
+def parse_srt(text: str, keep_position=False):
     """[(시작, 끝, 대사)] 목록. 시간은 원본 그대로 둔다."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     marks = [(i, m) for i, m in ((i, TIME.search(l)) for i, l in enumerate(lines)) if m]
@@ -93,7 +119,7 @@ def parse_srt(text: str):
         if n + 1 < len(marks) and body and body[-1].strip().isdigit():
             body = body[:-1]  # 다음 자막의 번호
         s = "\n".join(l.strip() for l in body if l.strip())
-        s = re.sub(r"\{[^}]*\}|</?font[^>]*>", "", s).strip()
+        s = re.sub(r"</?font[^>]*>" if keep_position else r"\{[^}]*\}|</?font[^>]*>", "", s).strip()
         if s:
             cues.append((m[1].replace(".", ","), m[2].replace(".", ","), s))
     return cues
@@ -211,7 +237,7 @@ SCHEMA = {
     "required": ["lines"], "additionalProperties": False,
 }
 
-GUIDE_PROMPT = """아래는 「{title}」의 영어 자막 전체다. 한국어 자막 번역가가 처음부터 끝까지 일관되게 쓸 번역 지침을 한국어로 800자 이내로 써라.
+GUIDE_PROMPT = """아래는 「{title}」의 자막 전체다. 한국어 자막 번역가가 처음부터 끝까지 일관되게 쓸 번역 지침을 한국어로 800자 이내로 써라.
 - 주요 인물과 고유명사의 한글 표기 (널리 알려진 표기가 있으면 그것을 따른다)
 - 인물 관계별 말투: 누가 누구에게 존댓말을 쓰고 반말을 쓰는지, 도중에 바뀌면 언제인지
 - 반복되는 용어와 작품의 분위기
@@ -221,7 +247,7 @@ GUIDE_PROMPT = """아래는 「{title}」의 영어 자막 전체다. 한국어 
 {text}
 </subtitles>"""
 
-SYSTEM = """너는 영화와 드라마를 옮기는 한국어 자막 번역가다. 「{title}」의 영어 자막을 한국어로 번역한다.
+SYSTEM = """너는 영화와 드라마를 옮기는 한국어 자막 번역가다. 「{title}」의 자막을 한국어로 번역한다.
 
 - 직역하지 말고 한국어 화자가 실제로 할 법한 말로 옮긴다. 욕설과 농담도 원문의 세기와 의도를 살린다.
 - 화면에서 읽을 시간이 짧으므로 간결하게 쓴다. 한 줄은 20자 안팎, 최대 두 줄이고 줄바꿈은 \\n이다.
@@ -234,12 +260,59 @@ SYSTEM = """너는 영화와 드라마를 옮기는 한국어 자막 번역가�
 {guide}"""
 
 
+TAG = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}")
+LEAD = re.compile(r"(?:\{\\[^}]*\}\s*)+")
+WRAP = re.compile(r"(<(\w+)[^>]*>)([^<]*)(</\2>)")
+
+
+def unwrap(text):
+    """(앞에 붙일 것, 번역할 글, 뒤에 붙일 것). 위치 표시와 전체를 감싼 <i>는 떼어 두었다가 그대로 다시 붙인다."""
+    lead = LEAD.match(text)
+    head = lead[0].strip() if lead else ""
+    body = text[lead.end():] if lead else text
+    parts = [WRAP.fullmatch(body)] if WRAP.fullmatch(body) else [WRAP.fullmatch(l.strip()) for l in body.split("\n")]
+    if all(parts) and len({m[1] for m in parts}) == 1:
+        return head + parts[0][1], "\n".join(m[3] for m in parts).strip(), parts[0][4]
+    return head, body.strip(), ""
+
+
+def has_words(text):
+    return any(c.isalpha() for c in TAG.sub("", text))
+
+
+def tidy(source, text):
+    """번역문 다듬기. 태그가 원문과 다르면 빼고, srt 칸을 끊는 빈 줄을 없앤다."""
+    text = text.replace("\\n", "\n").replace("\r", "").replace("-->", "→")
+    if TAG.findall(text) != TAG.findall(source):
+        text = TAG.sub("", text)
+    return "\n".join(l.strip() for l in text.split("\n") if l.strip())
+
+
+def seconds(mark):
+    h, m, s = mark.replace(",", ".").split(":")
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def split_scenes(ids, cues):
+    out = []
+    while ids:
+        end = len(ids)
+        if end > CHUNK:
+            gap = lambda e: seconds(cues[ids[e] - 1][0]) - seconds(cues[ids[e - 1] - 1][1])
+            end = max(range(CHUNK_MIN, CHUNK + 1), key=lambda e: (gap(e), e))
+        out.append(ids[:end])
+        ids = ids[end:]
+    return out
+
+
 class Translator:
     def __init__(self):
         import anthropic
         self.sdk = anthropic
         self.client = anthropic.Anthropic(max_retries=4)
         self.tokens_in = self.tokens_out = 0
+        self.cost = 0.0
+        self.left = 0  # 번역하지 못해 원문으로 남긴 줄
 
     def call(self, content, system=None, schema=None):
         kw = {"output_config": {"effort": "medium"}}
@@ -248,57 +321,103 @@ class Translator:
         if schema:
             kw["output_config"]["format"] = {"type": "json_schema", "schema": schema}
         try:
-            r = self.client.beta.messages.create(
-                model=MODEL, max_tokens=16000,
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-                messages=[{"role": "user", "content": content}], **kw)
+            kw.update(model=MODEL, max_tokens=16000, messages=[{"role": "user", "content": content}])
+            if "haiku" in MODEL:  # Haiku는 거절됐을 때 다른 모델로 넘기는 기능이 없다
+                r = self.client.messages.create(**kw)
+            else:
+                r = self.client.beta.messages.create(
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kw)
         except self.sdk.BadRequestError as e:
             if "credit balance" in str(e).lower():
                 raise StopRun("API 잔액이 부족합니다. Console의 Billing에서 충전하세요.")
             raise FileError(f"요청 거부: {e}")
         except self.sdk.AuthenticationError:
-            raise StopRun("API 키가 올바르지 않습니다. .env를 확인하세요.")
+            raise StopRun("API 키가 올바르지 않습니다. 설정을 확인하세요.")
         except self.sdk.APIError as e:
             raise StopRun(f"API 오류: {e}")
         self.tokens_in += r.usage.input_tokens
         self.tokens_out += r.usage.output_tokens
-        if r.stop_reason == "refusal":
-            raise FileError("AI가 이 자막의 번역을 거절함")
-        if r.stop_reason != "end_turn":
+        rate = PRICES.get(MODEL, (0, 0))
+        # Haiku는 질문이 10만 토큰을 넘으면 다섯 배
+        times = 5 if "haiku" in MODEL and r.usage.input_tokens > 100_000 else 1
+        self.cost += (r.usage.input_tokens * rate[0] + r.usage.output_tokens * rate[1]) * times / 1e6
+        if r.stop_reason != "end_turn":  # 거절되거나 끊긴 답은 쓰지 않는다
             return None
         return "".join(b.text for b in r.content if b.type == "text")
 
-    def chunk(self, system, items, before, retry=True):
-        payload = {"previous": before, "translate": [{"id": i, "text": t} for i, t in items]}
-        out = self.call("translate의 각 항목을 번역하라. previous는 바로 앞 대사와 번역이며 참고용이다.\n"
+    def chunk(self, system, items, before, after, retry=False):
+        """{id: 번역}. 빠진 줄은 다시 묻고, 하나도 못 받으면 반으로 나눈다. 끝내 안 되는 줄은 빠진 채 돌려준다."""
+        payload = {"previous": before, "translate": [{"id": i, "text": t} for i, t in items], "next": after}
+        out = self.call("translate의 각 항목을 번역하라. previous는 바로 앞 대사와 번역, next는 바로 뒤 대사이며 참고용이다.\n"
                         + json.dumps(payload, ensure_ascii=False), system, SCHEMA)
+        source, got = dict(items), {}
         try:
-            lines = json.loads(out or "")["lines"]
-            result = {l["id"]: l["text"].replace("\\n", "\n").strip() for l in lines}
-        except (ValueError, KeyError, TypeError):
-            lines, result = [], {}
-        blanks = sum(not t for t in result.values())
-        if len(lines) == len(items) and set(result) == {i for i, _ in items} and blanks <= max(2, len(items) // 10):
-            return result
-        if retry:
-            return self.chunk(system, items, before, retry=False)
-        if len(items) <= 10:
-            raise FileError("번역 결과가 원본 줄과 맞지 않음")
-        mid = len(items) // 2
-        first = self.chunk(system, items[:mid], before)
-        ctx = [{"en": t, "ko": first[i]} for i, t in items[:mid]][-CONTEXT:]
-        return {**first, **self.chunk(system, items[mid:], ctx)}
+            for l in json.loads(out or "")["lines"]:
+                if l["id"] in source:
+                    got.setdefault(l["id"], tidy(source[l["id"]], l["text"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        blanks = [i for i, t in got.items() if not t]
+        if len(blanks) > max(2, len(items) // 10):  # 광고라며 너무 많이 비웠으면 믿지 않는다
+            for i in blanks:
+                del got[i]
+        missing = [(i, t) for i, t in items if i not in got]
+        if not missing or (retry and len(items) == 1):
+            return got
+        half = len(missing) if got or len(missing) == 1 else len(missing) // 2
+        for part in (missing[:half], missing[half:]):
+            if part:
+                got.update(self.chunk(system, part, before, after, retry=True))
+        return got
 
     def translate(self, title, cues, progress=lambda done, total: None):
-        guide = self.call(GUIDE_PROMPT.format(title=title, text="\n".join(c[2] for c in cues)))
+        """한국어 자막 목록. 중간에 끊기면 한 데까지 적어 두고, 다음에 같은 자막을 번역할 때 이어서 한다."""
+        parts = {i: unwrap(c[2]) for i, c in enumerate(cues, 1)}
+        work = [i for i in parts if has_words(parts[i][1])]
+        digest = hashlib.sha256(json.dumps([MODEL, cues], ensure_ascii=False).encode()).hexdigest()[:32]
+        memo = STATE_FILE.with_name("partial") / f"{digest}.json"
+        try:
+            saved = json.loads(memo.read_text("utf-8"))
+            guide, done = saved["guide"], {int(i): t for i, t in saved["done"].items()}
+        except (OSError, ValueError, KeyError):
+            guide, done = None, {}
+        progress(len(done), len(work))
+
+        def keep():
+            memo.parent.mkdir(exist_ok=True)
+            tmp = memo.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"guide": guide, "done": done}, ensure_ascii=False), "utf-8")
+            tmp.replace(memo)
+
+        if guide is None:
+            guide = "" if len(work) < 20 else self.call(
+                GUIDE_PROMPT.format(title=title, text="\n".join(parts[i][1] for i in work))) or ""
+            keep()
         system = SYSTEM.format(title=title, guide=guide or "없음")
-        items, done = [(i, c[2]) for i, c in enumerate(cues, 1)], {}
-        for start in range(0, len(items), CHUNK):
-            before = [{"en": t, "ko": done[i]} for i, t in items[max(0, start - CONTEXT):start]]
-            done.update(self.chunk(system, items[start:start + CHUNK], before))
-            log(f"  {min(start + CHUNK, len(items))}/{len(items)}줄")
-            progress(min(start + CHUNK, len(items)), len(items))
-        return [(a, b, done[i]) for i, (a, b, _) in enumerate(cues, 1) if done[i]]
+        for ids in split_scenes([i for i in work if i not in done], cues):
+            progress(len(done), len(work))
+            before = [{"en": parts[i][1], "ko": done[i]} for i in work if i < ids[0] and i in done][-CONTEXT:]
+            after = [parts[i][1] for i in work if i > ids[-1]][:5]
+            got = self.chunk(system, [(i, parts[i][1]) for i in ids], before, after)
+            done.update(got)
+            keep()
+            log(f"  {len(done)}/{len(work)}줄")
+        progress(len(done), len(work))
+        self.left = len(work) - len(done)
+        if self.left > max(2, len(work) // 10):
+            raise FileError(f"번역하지 못한 줄이 너무 많음 ({self.left}줄). 다시 하면 남은 줄만 번역함")
+        out = []
+        for i, (a, b, text) in enumerate(cues, 1):
+            if i in done:
+                text = parts[i][0] + done[i] + parts[i][2] if done[i] else ""
+            if text:
+                out.append((a, b, text))
+        self.memo = memo
+        return out
+
+    def forget(self):
+        """저장까지 끝났으면 이어서 하기용 기록을 지운다."""
+        self.memo.unlink(missing_ok=True)
 
 
 def write_srt(path: Path, cues):
@@ -330,9 +449,8 @@ def save_state(state):
 HISTORY_COLS = ["시각", "결과", "영상", "원본", "모델", "줄수", "입력토큰", "출력토큰", "예상비용($)", "비고"]
 
 
-def add_history(name, source, ok, lines, used, note=""):
-    price = PRICES.get(MODEL)
-    cost = f"{(used[0] * price[0] + used[1] * price[1]) / 1e6:.3f}" if price else ""
+def add_history(name, source, ok, lines, used, note="", cost=0.0):
+    cost = f"{cost:.3f}" if MODEL in PRICES else ""
     new = not HISTORY_FILE.exists()
     with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as f:
         if new:
@@ -400,7 +518,7 @@ def run_once(dry=False, only=None):
         if not dry and only is None and state["count"] >= DAILY_LIMIT:
             log(f"오늘 한도 {DAILY_LIMIT}편을 채웠습니다. 나머지는 내일 이어서 합니다.")
             break
-        billed, saved, note, before = False, 0, "", (0, 0)
+        billed, saved, note, before = False, 0, "", (0, 0, 0.0)
         try:
             if only is not None:
                 source, why = inspect(video, sidecars)
@@ -420,11 +538,13 @@ def run_once(dry=False, only=None):
             log(f"번역 시작: {name}  ({why})")
             cues = load_cues(video, source)
             translator = translator or Translator()
-            billed, before = True, (translator.tokens_in, translator.tokens_out)
+            billed, before = True, (translator.tokens_in, translator.tokens_out, translator.cost)
             result = translator.translate(video.stem, cues)
             out = video.with_name(video.stem + ".ko.srt")
             write_srt(out, result)
+            translator.forget()
             saved = len(result)
+            note = f"{translator.left}줄은 원문 그대로" if translator.left else ""
             state["failed"].pop(name, None)
             log(f"저장 완료: {out.name}")
         except StopRun as e:
@@ -440,7 +560,8 @@ def run_once(dry=False, only=None):
             if billed:
                 state["count"] += only is None
                 add_history(name, why, saved > 0, saved,
-                            (translator.tokens_in - before[0], translator.tokens_out - before[1]), note)
+                            (translator.tokens_in - before[0], translator.tokens_out - before[1]), note,
+                            translator.cost - before[2])
             if not dry:
                 save_state(state)
     for why, n in sorted(counts.items()):
